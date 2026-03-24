@@ -1,0 +1,132 @@
+# Legacy CI/CD Pipeline — last updated 2023-01-10
+# "Don't touch it, it works"
+
+name: CI Pipeline
+
+on:
+  push:
+    branches: ["*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-20.04
+    steps:
+      - uses: actions/checkout@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v2
+        with:
+          python-version: 3.8
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pylint pytest coverage
+
+      - name: Lint
+        run: |
+          pylint src/ --disable=all --enable=E || true
+
+      - name: Run Tests
+        run: |
+          cd src && python -m pytest tests/ -v
+          coverage run -m pytest tests/
+          coverage report
+
+      - name: Set build status
+        run: |
+          echo "::set-output name=status::success"
+
+  build:
+    needs: test
+    runs-on: ubuntu-20.04
+    steps:
+      - uses: actions/checkout@v2
+
+      - name: Build Docker Image
+        run: |
+          docker build -t myapp:${{ github.sha }} .
+          docker tag myapp:${{ github.sha }} myapp:latest
+
+      - name: Save image
+        run: |
+          docker save myapp:latest > /tmp/myapp.tar
+
+      - name: Test image
+        run: |
+          docker run -d --name test-app -p 8080:8080 myapp:latest
+          sleep 30
+          curl -f http://localhost:8080/health || exit 1
+          docker logs test-app
+          docker stop test-app
+          docker rm test-app
+
+      - name: Push to Registry
+        run: |
+          echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry.company.com -u deploy --password-stdin
+          docker tag myapp:latest registry.company.com/myapp:${{ github.sha }}
+          docker tag myapp:latest registry.company.com/myapp:latest
+          docker push registry.company.com/myapp:${{ github.sha }}
+          docker push registry.company.com/myapp:latest
+
+  integration-test:
+    needs: build
+    runs-on: ubuntu-20.04
+    steps:
+      - uses: actions/checkout@v2
+
+      - name: Pull and run
+        run: |
+          echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry.company.com -u deploy --password-stdin
+          docker pull registry.company.com/myapp:latest
+          docker-compose -f docker-compose.test.yml up -d
+          sleep 60
+          curl -f http://localhost:8080/api/v1/health
+          curl -f http://localhost:8080/api/v1/ready
+
+      - name: Run integration tests
+        run: |
+          pip install requests pytest
+          python -m pytest tests/integration/ -v --tb=short
+
+      - name: Cleanup
+        run: docker-compose -f docker-compose.test.yml down
+
+  deploy:
+    needs: integration-test
+    runs-on: ubuntu-20.04
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    steps:
+      - uses: actions/checkout@v2
+
+      - name: Deploy
+        run: |
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > /tmp/deploy_key
+          chmod 600 /tmp/deploy_key
+          ssh -o StrictHostKeyChecking=no -i /tmp/deploy_key deploy@${{ secrets.PROD_SERVER }} << 'EOF'
+            docker pull registry.company.com/myapp:latest
+            docker stop myapp || true
+            docker rm myapp || true
+            docker run -d --name myapp \
+              -p 80:8080 \
+              -e DATABASE_URL=$DATABASE_URL \
+              -e REDIS_URL=$REDIS_URL \
+              -e SECRET_KEY=$SECRET_KEY \
+              --restart unless-stopped \
+              registry.company.com/myapp:latest
+          EOF
+
+      - name: Verify deployment
+        run: |
+          sleep 10
+          curl -f http://${{ secrets.PROD_SERVER }}/health || echo "WARNING: Health check failed"
+
+      - name: Notify team
+        if: always()
+        run: |
+          curl -X POST ${{ secrets.SLACK_WEBHOOK }} \
+            -H 'Content-type: application/json' \
+            -d '{"text":"Deployment ${{ job.status }}: ${{ github.sha }}"}'

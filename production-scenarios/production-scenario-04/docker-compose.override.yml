@@ -1,0 +1,63 @@
+# Docker Compose Override — for local development
+# Used alongside the Terraform-managed stack for dev convenience
+# Run: docker compose -f docker-compose.override.yml up
+
+services:
+  api-dev:
+    image: mycompany/platform-api:3.2.1
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql://platform_app:kP9$$mN2xR7vL@localhost:5432/platform_db
+      - REDIS_URL=redis://localhost:6379/0
+      - LOG_LEVEL=debug
+      - LOG_FORMAT=text
+      - CORS_ORIGINS=*
+      - RATE_LIMIT=0
+      - RELOAD=true
+    volumes:
+      - ./src:/app/src:ro
+    network_mode: host
+    depends_on:
+      postgres-dev:
+        condition: service_healthy
+
+  postgres-dev:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=platform_app
+      - POSTGRES_PASSWORD=kP9$$mN2xR7vL
+      - POSTGRES_DB=platform_db
+    volumes:
+      - pgdata-dev:/var/lib/postgresql/data
+      - ./migrations/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U platform_app -d platform_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis-dev:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: redis-server --maxmemory 64mb --maxmemory-policy allkeys-lru
+
+  grafana-dev:
+    image: grafana/grafana:10.2.0
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-dev:/var/lib/grafana
+
+volumes:
+  pgdata-dev:
+  grafana-dev:
